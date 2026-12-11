@@ -125,7 +125,9 @@ Admin- or tenant-creatable, the levers you actually pull:
 - **AddonInstall**: a tenant attaches an addon to clusters via a label selector.
   References the `Addon` by `spec.addonRef`. Created in the cluster's Supervisor namespace.
   `stopMatchingBehavior` decides whether the addon's resources are removed or left behind
-  when a cluster stops matching the selector. With `crossNamespaceSelection: Allowed`, one
+  when a cluster stops matching the selector and no other AddonInstall for that addon still
+  selects it (`Delete`, the default; `Retain`; or `OrphanOutputs`, which keeps the rendered
+  resources). With `crossNamespaceSelection: Allowed`, one
   AddonInstall selects clusters in **every** namespace. There is one for telegraf,
   `vcfops-telegraf-addoninstall` in `vmware-system-vks-public`, selecting
   `addons.kubernetes.vmware.com/automated-monitoring=enabled`. Its field manager is
@@ -140,9 +142,12 @@ Admin- or tenant-creatable, the levers you actually pull:
   ClusterAddon after 5 minutes. Touching the AddonInstall (any annotation) made them at
   once, and a namespaced AddonInstall in the cluster's own namespace made one at once. How
   long the cross-namespace one takes on its own was not measured.
-- **AddonConfig**: per-cluster values, validated against the ACD schema. Must be named
-  `<cluster-name>-<addon-name>` — that name is how the system pairs config to cluster — in
-  the cluster's Supervisor namespace, with annotation
+- **AddonConfig**: per-cluster values, validated against the ACD schema. Named
+  `<cluster-name>-<addon-name>` by default — that name is how the system pairs config to
+  cluster — in the cluster's Supervisor namespace. The default comes from
+  `AddonInstall.spec.addonConfigNameTemplate` (`"{{.cluster.name}}-{{.addon.name}}"` when
+  unset; immutable once set; the CRD asks that it stay unique per addon and cluster), and
+  the ClusterAddon records the name in use in `status.addonConfigName`. Annotate it with
   `clusteraddon.addons.kubernetes.vmware.com/owned-for-deletion: "true"` so it is garbage
   collected with the ClusterAddon. `spec` has exactly three fields —
   `addonConfigDefinitionRef`, `clusterName`, `values` — so there is **no** `secretRef` or
@@ -158,6 +163,37 @@ Created for you per matched cluster, and the thing to actually debug:
 - **ClusterAddon**: one per cluster the `AddonInstall` selector matched. This is where the
   ACD's output templates evaluate, against that cluster's `AddonConfig`, so template errors
   surface in *its* conditions, per cluster, rather than anywhere upstream.
+
+**An addon installs once per cluster.** The CRD says it: "One ClusterAddon is created for
+each (Cluster, Addon) pair that an AddonInstall selects." A second AddonInstall for the same
+addon and cluster is not refused, and it does not add a second copy. It joins
+`status.candidateAddonInstalls` on the one ClusterAddon, and `status.activeAddonInstall`
+names the one that drives it. Verified on VKS 3.8 with headlamp on a throwaway cluster:
+
+1. Install A pinned `0.42.0` (`releaseFilter.ref`): one ClusterAddon, A active, AddonConfig
+   `dup-test-headlamp`.
+2. Install B pinned `0.45.0`, with its own `addonConfigNameTemplate`
+   (`"{{.cluster.name}}-{{.addon.name}}-b"`): admitted without a webhook error. B became
+   active, A stayed a candidate, and the ClusterAddon set `AddonInstallConflict=True`
+   (reason `MultipleAddonInstalls`). The guest kept one PackageInstall, upgraded in place
+   to `0.45.0`. A's AddonConfig was deleted, and only `dup-test-headlamp-b` remained. A
+   separate config name does not make a separate instance.
+3. B deleted: A became active again but could not apply its pin, because the controller does
+   not downgrade. `AddonReleaseSelected=False`:
+   ```
+   failed to select addonRelease: expected to find at least one, but did not (details: all=1 -> after-kubernetes-version-check=1 -> after-worker-version-check=1 -> after-upgrade-version-check=0) failed to select item
+   ```
+   The ClusterAddon stayed on `0.45.0` with B's leftover AddonConfig, unchanged after 4
+   minutes.
+4. A deleted: the ClusterAddon and the guest PackageInstall were removed.
+
+B was created second, pinned the higher version, and sorts later by name; which of those made
+it active was not isolated. Rules that follow: keep one AddonInstall per addon per cluster,
+watch for `AddonInstallConflict=True` as the sign of an overlap, and do not count on a
+lower-pinned candidate as a fallback. `stopMatchingBehavior` only applies once no candidate is
+left. To run two copies of one piece of software on a cluster, publish the second as its own
+addon (its own Addon name), and render it into its own namespace, with its own release name
+and its own cluster-scoped resource names. Shared CRDs are the usual blocker.
 
 **Two writers can share one AddonConfig with server-side apply.** `spec.values` is
 `x-kubernetes-preserve-unknown-fields`, and SSA tracks ownership per nested map key inside
@@ -1090,6 +1126,13 @@ You can learn a lot without a full build/upload cycle.
 - **Read reconcile errors**: `AddonRepositoryInstall`, `PackageInstall` and `ClusterAddon`
   all expose `status.usefulErrorMessage` / conditions. The addon controller reports template
   errors in the ClusterAddon conditions, per cluster, after install.
+- **Find overlapping AddonInstalls**: any ClusterAddon with more than one candidate has two
+  installs fighting over it (see *An addon installs once per cluster*):
+  ```sh
+  kubectl get clusteraddon -A -o json | jq -r '.items[]
+    | select((.status.candidateAddonInstalls // []) | length > 1)
+    | "\(.metadata.namespace)/\(.metadata.name) active=\(.status.activeAddonInstall.name) candidates=\([.status.candidateAddonInstalls[].name] | join(","))"'
+  ```
 - **Check who reconciles what**: an AddonInstall creates a guest PackageInstall (annotation
   `addons.kubernetes.vmware.com/addoninstall-name`). Guest Package CRs carry
   `packaging.carvel.dev/package-repository-ref` if fetched by a repo, or none if manager-synced.
